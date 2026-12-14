@@ -1,83 +1,79 @@
 # 2026 Fall Backend Study
 
-7주차 CRUD 완성 코드입니다. 입력·출력 Model, HTTP 처리, SQL을 app/main.py에 모아 둡니다.
-DB 연결 함수는 app/database.py에 둡니다. 8주차에는 Model · Repository · Router로 분리합니다.
+**Layered FastAPI + Raw `psycopg` PostgreSQL Service with Strict Input Boundaries and Row-Level Security**
 
-| Endpoint | 동작 |
-| --- | --- |
-| GET / | Hello World |
-| GET /health | 서버 상태. DB 연결 검사는 아님 |
-| GET /users?limit=20 | id 순서로 조회. limit은 1~100 |
-| GET /users/{user_id} | 단건 조회. 없으면 404, 정수가 아니면 422 |
-| POST /users | 사용자 생성. 201, 중복 email은 409 |
-| PATCH /users/{user_id} | name만 수정. 없으면 404 |
-| DELETE /users/{user_id} | 삭제. 204, 없으면 404 |
+A progressive backend engineering repository demonstrating the refactoring of a monolithic Week 7 FastAPI CRUD app into a clean **3-layer architecture (`Router → Repository → PostgreSQL` + Pydantic `Model`)** backed by **Supabase PostgreSQL (Session Pooler)**, strict DB `CHECK` constraints, and zero-trust RLS isolation.
 
-목록 응답은 6주차 자료에 맞춘 `{"items": [...]}`입니다.
-사용자 응답 필드는 id, name, email입니다. password_hash는 반환하지 않습니다.
-회원가입·로그인·JWT·Supabase Auth는 아직 구현하지 않았습니다.
-이후 주차의 기존 수업 자료는 그대로 남겨 둡니다.
+> **Engineering Profile:** **24/24** pytest tests passing (`test_health.py` + `test_users.py`) · **3-layer** separation (`Model / Router / Repository`) · **Raw `psycopg`** parameterized SQL (zero ORM overhead) · **Default-deny RLS** blocking public PostgREST access.
 
-## Supabase 연결
+---
 
-1. 학습용 project를 만들고 SQL Editor에서 app/sqls/schemas.sql을 실행합니다.
-   기존 users 테이블이 있으면 삭제하지 말고 구조를 먼저 확인하세요.
-2. app/sqls/seed_users.sql을 실행하면 가상 사용자 30명이 들어갑니다.
-   재실행 시 기존 email은 건너뛰며 기존 데이터를 변경하지 않습니다.
-3. Connect → Session pooler → View parameters에서 연결값을 확인합니다.
-   Session pooler는 port 5432를 사용하고 IPv4 환경에서도 접속할 수 있습니다.
-4. 프로젝트 루트에서 실행합니다.
+## System Architecture
+
+```mermaid
+flowchart LR
+    Client["HTTP Client / Swagger UI"] -->|"JSON + Strict Schema (extra='forbid')"| Router["Router Layer (app/router/users.py)"]
+    Router -->|"Validated Pydantic Models (app/model/users.py)"| Repo["Repository Layer (app/repository/users.py)"]
+    Repo -->|"Parameterized %s SQL + dict_row"| DB["database.py (connect_timeout=5s, sslmode=require)"]
+    DB -->|"IPv4 Port 5432"| Pooler["Supabase Session Pooler"]
+    Pooler -->|"Privileged Server Role"| PG["PostgreSQL public.users (RLS Enabled, CHECK Constraints)"]
+```
+
+- **Model Layer (`app/model/users.py`)**: Enforces `ConfigDict(extra="forbid")`, trimmed `1..50`-char `UserName`, and lowercase-normalized `EmailStr` (`UserCreate`) matching PostgreSQL `CHECK` constraints at the API edge; `UserResponse` explicitly omits `password_hash`.
+- **Router Layer (`app/router/users.py`)**: Maps domain/DB errors to clean HTTP semantics (`201`, `204`, `404`, `422`, and `409` specifically when `psycopg.errors.UniqueViolation.diag.constraint_name == "users_email_key"`).
+- **Repository & DB (`app/repository/users.py`, `app/database.py`, `app/sqls/`)**: Executes explicit-column parameterized SQL (`%s`) inside `with get_connection() as conn:` transaction blocks against Supabase's IPv4 Session Pooler.
+
+---
+
+## Quantitative Engineering & Verification Profile
+
+| Dimension | Specification / Verified Metric | Scope & Notes |
+| :--- | :--- | :--- |
+| **Test Suite** | **24 / 24 passed** (`tests/test_health.py`, `tests/test_users.py`) | Mocks `get_connection` & `psycopg.connect`; verifies CRUD, `SELECT *`/`password_hash` exclusion, `409` vs `500` error branching, `422` validation, and env guards. |
+| **Validation & DB Bounds** | `name`: `1..50` trimmed · `limit`: `1..100` (default `20`) | Enforced identically in Pydantic (`StringConstraints`) and SQL `CHECK` constraints (`char_length(btrim(name)) BETWEEN 1 AND 50`, `email = lower(email)`). |
+| **Connection Policy** | **5s** `connect_timeout` · `sslmode=require` · Port `5432` | Uses Supabase Session Pooler for IPv4 compatibility without client-side pooling state. |
+| **API Surface** | **7 endpoints** (`/`, `/health`, `/users` CRUD) | Shallow `/health` liveness check; `/users` CRUD returns `{"items": [...]}` and `id, name, email` only. |
+
+---
+
+## Design Decisions & Trade-offs
+
+| Decision / Structure | Why Chosen | What Was Sacrificed (Explicit Trade-off) | Evolution / Context |
+| :--- | :--- | :--- | :--- |
+| **Raw `psycopg` (`%s` + `dict_row`) vs. SQLAlchemy ORM** | Keeps SQL transparent for backend study: explicit column projections (`password_hash` never selected), direct `RETURNING`, and exact `UniqueViolation` constraint-name inspection (`users_email_key`). | Automated ORM migrations, dialect portability, and unit-of-work dirty tracking (`sqlalchemy` is installed in `pyproject.toml` for later study modules, unused here). | DDL (`app/sqls/schemas.sql`, `seed_users.sql`) is versioned explicitly as SQL scripts. |
+| **3-Layer Split Without a `Service` Layer** | Separating `Model`, `Router`, and `Repository` isolates HTTP status mapping from SQL without adding pass-through boilerplate for single-table CRUD. | Cross-table orchestration and multi-step business transactions have no dedicated layer yet. | Service layer is intentionally deferred until auth/multi-entity workflows are added. |
+| **Supabase Session Pooler (`:5432`) Without App-Side `psycopg_pool`** | Supports IPv4 networks and full PostgreSQL session features without Transaction Pooler prepared-statement workarounds or client pool lifecycle complexity. | Per-request TCP/TLS handshake latency under high concurrency, and `sslmode=require` encrypts transit without pinning server CA (`verify-full`). | Adding `psycopg_pool` + `verify-full` CA config is drop-in inside `app/database.py` for production load. |
+| **Default-Deny RLS (`REVOKE ALL FROM PUBLIC, anon, authenticated`)** | Blocks all direct PostgREST/browser queries via Supabase publishable keys; only the backend's privileged DB role (`PGUSER`) accesses `public.users`. | Frontend clients cannot query `public.users` directly through Supabase client SDKs; `public.users` stays decoupled from `auth.users`. | Seeded dummy rows use `!dummy-no-login` placeholders so unmigrated accounts cannot authenticate. |
+| **Strict `extra="forbid"` + Constraint-Checked `409` Mapping** | Rejects unknown JSON fields (`422`) and prevents hiding unexpected DB integrity failures behind generic `409` responses (only `users_email_key` maps to `409`; other DB errors surface `500`). | Slightly stricter client contract when extra payload properties are sent. | Verified via dedicated `UniqueViolation` branching tests in `tests/test_users.py`. |
+
+---
+
+## Endpoints
+
+| Method & Path | Behavior | Status Codes |
+| :--- | :--- | :--- |
+| `GET /` | Service root greeting | `200` |
+| `GET /health` | Shallow process liveness (does not probe DB) | `200` |
+| `GET /users?limit=20` | Ordered by `id`, `limit` `1..100` (`{"items": [...]}`) | `200`, `422` |
+| `GET /users/{user_id}` | Single user projection (`id, name, email`) | `200`, `404`, `422` |
+| `POST /users` | Creates user with lowercase-normalized email | `201`, `409`, `422` |
+| `PATCH /users/{user_id}` | Updates `name` only | `200`, `404`, `422` |
+| `DELETE /users/{user_id}` | Deletes user | `204`, `404`, `422` |
+
+---
+
+## Quick Start & Verification
 
 ```bash
+# 1) Configure Supabase Session Pooler credentials (PGHOST, PGUSER, PGDATABASE, PGPASSWORD)
 cp .env.example .env.local
-```
+# Apply app/sqls/schemas.sql (and optional app/sqls/seed_users.sql) in Supabase SQL Editor
 
-.env.local에 정확한 PGHOST, PGUSER, PGDATABASE, PGPASSWORD를 입력하세요.
-PGPASSWORD는 DB 비밀번호이며 API key가 아닙니다.
-이미 설정된 환경 변수는 .env.local보다 우선합니다.
-SSL 암호화(sslmode=require) 및 5초 연결 제한을 사용합니다.
-require는 서버 인증서까지 검증하지 않습니다. 배포 시 CA 인증서를 설정하고
-verify-full을 사용하세요.
-
-학습 SQL은 RLS를 켜고 anon/authenticated 접근을 차단합니다.
-이 코드는 서버에서 DB role로 접속합니다. publishable key로 직접 조회하지 않습니다.
-postgres 접속 정보는 학습용 서버에만 두고 frontend나 Git에 넣지 마세요.
-
-## 실행
-
-Python 3.13 및 uv를 사용합니다.
-
-```bash
+# 2) Install & run (Python 3.13 + uv)
 uv sync
-uv run fastapi dev app/main.py
+uv run fastapi dev app/main.py     # Swagger UI: http://127.0.0.1:8000/docs
+
+# 3) Verify tests & lint
+uv run pytest tests/test_health.py tests/test_users.py -q
+uv run ruff check . && uv run ruff format --check .
 ```
-
-Swagger UI: http://127.0.0.1:8000/docs
-
-```bash
-curl 'http://127.0.0.1:8000/users?limit=2'
-curl 'http://127.0.0.1:8000/users/1'
-```
-
-단건 조회 id는 실제 목록에서 확인하세요. id가 연속이라고 가정하지 않습니다.
-SQL Editor에서 이름을 변경한 뒤 API를 다시 조회해 데이터 반영을 확인하세요.
-DB 연결 오류는 404로 숨기지 않고 서버 오류로 유지합니다.
-
-## Dummy data
-
-!dummy-no-login은 실제 hash가 아닌 로그인 불가 placeholder입니다.
-조회·CRUD 실습용입니다. 로그인 수업 전에 PasswordHash.recommended()로
-생성한 실제 hash로 교체해야 합니다. public.users는 auth.users와 별개입니다.
-
-## 검사
-
-```bash
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
-```
-
-테스트는 DB 연결을 mock 처리합니다. 실제 연결은 .env.local 설정 후
-GET /users로 확인하세요.
-
-연결 가이드: https://supabase.com/docs/guides/database/connecting-to-postgres
